@@ -47,6 +47,36 @@ test('subscription rows escape names and user badges', () => {
     assert.deepEqual(toggle.args, [1, true]);
 });
 
+test('subscription source cell and actions escape every field', () => {
+    const source = {
+        url: EVIL, interval_hours: EVIL, last_status: EVIL, last_message: EVIL,
+        last_run_at: EVIL, last_success_at: EVIL, next_run_at: EVIL
+    };
+    const html = R.subscriptionRow({ id: 3, name: 'n', user_names: [], source });
+    assertInert(html);
+    assert.ok(!html.includes(EVIL), '来源字段原样出现在 HTML 中');
+    const actions = actionArgs(html).map(item => item.action);
+    assert.ok(actions.includes('refreshSubscriptionSource'));
+    assert.ok(actions.includes('showSubscriptionSourceModal'));
+    assert.deepEqual(actionArgs(html).find(item => item.action === 'refreshSubscriptionSource').args, [3]);
+});
+
+test('subscription source cell shows status, relative time and schedule', () => {
+    const now = Date.parse('2026-12-12T12:00:00Z');
+    const cell = R.subscriptionSourceCell({
+        url: 'https://a', interval_hours: 6, last_status: 'skipped', last_message: '机场返回了 0 个节点',
+        last_run_at: '2026-12-12T09:00:00Z', next_run_at: '2026-12-12T15:00:00Z'
+    }, now);
+    assert.match(cell, /badge-warning/);
+    assert.match(cell, /已跳过 · 3 小时前/);
+    assert.match(cell, /每 6 小时/);
+    assert.match(R.subscriptionSourceCell(null), /未设置/);
+    assert.doesNotMatch(R.subscriptionRow({ id: 4, name: 'n', user_names: [] }), /refreshSubscriptionSource/);
+    assert.equal(R.formatRelativeTime('2026-12-12T11:59:30Z', now), '刚刚');
+    assert.equal(R.formatRelativeTime('2026-12-10T12:00:00Z', now), '2 天前');
+    assert.equal(R.formatRelativeTime('garbage', now), '');
+});
+
 test('subscriptions default to enabled when the field is absent', () => {
     const html = R.subscriptionRow({ id: 2, name: 'n', user_names: [] });
     assert.ok(html.includes('badge-success'));

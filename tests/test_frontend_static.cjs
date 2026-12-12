@@ -123,7 +123,7 @@ const SAFE_CALLS = [
     'renderXuiInboundClientItem', 'renderUserOwnedNodeCard', 'userXuiClientBadges', 'xuiClientCountBadge',
     // renderers.js 内部的 HTML 片段函数（每个都在内部转义所有动态值）
     'icon', 'iconButton', 'overflowMenu', 'statusBadge', 'cellLabel', 'protocolBadge', 'nodeFlag',
-    'trafficCell', 'emptyNote', 'meterLevel', 'backendStatusBadge'
+    'trafficCell', 'emptyNote', 'meterLevel', 'backendStatusBadge', 'subscriptionSourceCell'
 ];
 const SAFE_CALL_RE = new RegExp(`(?<![\\w.$])(?:${SAFE_CALLS.join('|')})\\(`, 'g');
 

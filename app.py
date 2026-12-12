@@ -5,7 +5,7 @@ Web 管理界面主程序
 
 from flask import Flask, render_template, request, jsonify, session, redirect, url_for, make_response
 from storage import DATABASE_PATH, INSTANCE_DIR, backup_database
-from models import db, Admin, Subscription, Node, User, UserNode, UserXuiClient, Template, XuiConfig
+from models import db, Admin, Subscription, SubscriptionSource, Node, User, UserNode, UserXuiClient, Template, XuiConfig
 from parsers import ProxyParser
 from generator import ClashConfigGenerator
 from sqlalchemy.orm import selectinload
@@ -2991,7 +2991,8 @@ def _serialize_subscription(subscription):
         'user_names': [u.username for u in subscription.users],
         'user_count': len(subscription.users),
         'node_count': len(subscription.nodes),
-        'created_at': subscription.created_at.strftime('%Y-%m-%d %H:%M:%S') if subscription.created_at else None
+        'created_at': subscription.created_at.strftime('%Y-%m-%d %H:%M:%S') if subscription.created_at else None,
+        'source': _serialize_subscription_source(subscription.source)
     }
 
 
@@ -3012,7 +3013,7 @@ def manage_subscriptions():
     """获取或添加订阅（节点分组）"""
     if request.method == 'GET':
         subs = Subscription.query.options(
-            selectinload(Subscription.users), selectinload(Subscription.nodes)
+            selectinload(Subscription.users), selectinload(Subscription.nodes), selectinload(Subscription.source)
         ).order_by(Subscription.id).all()
         return jsonify([_serialize_subscription(s) for s in subs])
 
@@ -3306,6 +3307,341 @@ def _fetch_subscription_content(url):
     raise ApiError('订阅链接重定向次数过多', 400)
 
 
+# ============ 分组来源链接：一键更新 / 定时更新 ============
+#
+# 分组可以记住一个机场订阅链接。更新时按节点“原始名称”原地更新：
+#   - 同名节点只更新配置，保留节点 ID、排序、自定义名称、用户分配与链式引用；
+#   - 新节点插到该分组节点段的末尾；
+#   - 消失的节点删除；仍属于其他分组的只移出本分组；被链式节点引用的保留并提示。
+# 保护：拉到 0 个节点，或比当前少一半以上时跳过本次更新（机场“禁止更新订阅”期间
+# 常返回空列表，旧节点仍可用）；手动更新时可以选择强制执行。
+
+SOURCE_INTERVAL_CHOICES = (0, 1, 3, 6, 12, 24)
+SOURCE_SHRINK_RATIO = 0.5
+SOURCE_WORKER_CHECK_SECONDS = 60
+SOURCE_MESSAGE_MAX = 500
+SOURCE_URL_MAX = 2000
+_source_refresh_lock = threading.Lock()
+
+
+class SourceGuardError(ApiError):
+    """拉到的节点明显异常（为空或骤减），本次更新被保护规则跳过。"""
+
+    def __init__(self, message, fetched, current):
+        super().__init__(message, 409)
+        self.fetched = fetched
+        self.current = current
+
+
+def _iso_utc(value):
+    return value.strftime('%Y-%m-%dT%H:%M:%SZ') if value else None
+
+
+def _serialize_subscription_source(source):
+    if source is None:
+        return None
+    interval = int(source.interval_hours or 0)
+    next_run = None
+    if interval and source.last_run_at:
+        next_run = _iso_utc(source.last_run_at + timedelta(hours=interval))
+    return {
+        'url': source.url,
+        'interval_hours': interval,
+        'last_run_at': _iso_utc(source.last_run_at),
+        'last_success_at': _iso_utc(source.last_success_at),
+        'last_status': source.last_status,
+        'last_message': source.last_message,
+        'next_run_at': next_run,
+    }
+
+
+def _validate_source_url(url):
+    if not isinstance(url, str) or not url.strip():
+        raise ApiError('来源链接不能为空', 400)
+    url = url.strip()
+    if len(url) > SOURCE_URL_MAX:
+        raise ApiError('来源链接过长', 400)
+    parts = urlsplit(url)
+    if parts.scheme not in ('http', 'https') or not parts.hostname:
+        raise ApiError('来源链接必须是 http/https 地址', 400)
+    return url
+
+
+def _parse_source_interval(value):
+    try:
+        hours = int(value or 0)
+    except (TypeError, ValueError):
+        raise ApiError('自动更新间隔无效', 400)
+    if hours not in SOURCE_INTERVAL_CHOICES:
+        raise ApiError('自动更新间隔只能是 ' + ' / '.join(str(h) for h in SOURCE_INTERVAL_CHOICES) + ' 小时', 400)
+    return hours
+
+
+def _set_source_result(source, status, message, success=False):
+    now = datetime.utcnow()
+    source.last_run_at = now
+    if success:
+        source.last_success_at = now
+    source.last_status = status
+    source.last_message = (message or '')[:SOURCE_MESSAGE_MAX]
+
+
+def _record_source_result(subscription_id, status, message):
+    """在独立事务里记录一次失败/跳过的结果（不影响调用方的异常处理）。"""
+    db.session.rollback()
+    source = db.session.get(SubscriptionSource, subscription_id)
+    if source is None:
+        return
+    _set_source_result(source, status, message)
+    db.session.commit()
+
+
+def _upsert_subscription_source(subscription, url, interval_hours=None, status=None, message=None):
+    url = _validate_source_url(url)
+    source = subscription.source
+    if source is None:
+        source = SubscriptionSource(subscription_id=subscription.id, url=url, interval_hours=0)
+        subscription.source = source
+    elif source.url != url:
+        # 换了链接：旧链接的更新结果不再有参考意义
+        source.url = url
+        source.last_status = None
+        source.last_message = None
+    if interval_hours is not None:
+        source.interval_hours = interval_hours
+    if status:
+        _set_source_result(source, status, message, success=status in ('success', 'unchanged'))
+    return source
+
+
+def _apply_source_proxies(subscription, current_nodes, proxies):
+    """把拉到的节点按原始名称合并进分组。只改 session，不提交。"""
+    pool = {}
+    for node in current_nodes:
+        pool.setdefault(node.original_name or node.name, []).append(node)
+
+    matched, new_proxies = [], []
+    updated = unchanged = 0
+    for proxy in proxies:
+        candidates = pool.get(proxy['name'])
+        if not candidates:
+            new_proxies.append(proxy)
+            continue
+        node = candidates.pop(0)
+        config = copy.deepcopy(proxy)
+        config['name'] = node.name  # 保留在 clashshare 里改过的名称
+        if _strip_internal_keys(node.get_config()) != config:
+            node.set_config(config)
+            node.protocol = str(config['type'])
+            updated += 1
+        else:
+            unchanged += 1
+        matched.append(node)
+
+    added = []
+    if new_proxies:
+        if current_nodes:
+            # 插到本分组节点段的末尾：后面的节点整体后移
+            anchor = max(node.order or 0 for node in current_nodes)
+            Node.query.filter(Node.order > anchor).update(
+                {Node.order: Node.order + len(new_proxies)}, synchronize_session='fetch')
+            start = anchor + 1
+        else:
+            start = _next_node_order()
+        for index, proxy in enumerate(new_proxies):
+            added.append(_create_node_from_proxy(
+                proxy, subscription=subscription, order=start + index, bind_chain=False))
+
+    removed = unlinked = 0
+    kept = []
+    for node in (node for nodes in pool.values() for node in nodes):
+        if any(other.id != subscription.id for other in node.subscriptions):
+            node.subscriptions.remove(subscription)
+            unlinked += 1
+        elif _dependent_chain_exists({node.id}):
+            kept.append(node.name)
+        else:
+            db.session.delete(node)
+            removed += 1
+
+    # 机场内部的 dialer-proxy / relay 引用：与批量导入一致，绑定到本批节点
+    db.session.flush()
+    names = {}
+    for node in matched + added:
+        names.setdefault(node.original_name or node.name, node)
+        names.setdefault(node.name, node)
+    for node in matched + added:
+        config = node.get_config()
+        if any(_chain_references(config).values()) and not isinstance(config.get('__chain_links'), dict):
+            node.set_config(_bind_chain_links(config, names))
+
+    return {
+        'fetched': len(proxies), 'added': len(added), 'updated': updated, 'unchanged': unchanged,
+        'removed': removed, 'unlinked': unlinked, 'kept': kept,
+        'changed': bool(added or updated or removed or unlinked),
+    }
+
+
+def _source_summary_text(summary):
+    if not summary['changed']:
+        text = f"节点无变化（共 {summary['fetched']} 个）"
+    else:
+        parts = [f"{label} {summary[key]}" for key, label in
+                 (('added', '新增'), ('updated', '更新'), ('removed', '删除'), ('unlinked', '移出分组'))
+                 if summary[key]]
+        text = '、'.join(parts) + f"（共 {summary['fetched']} 个）"
+    if summary['kept']:
+        names = '、'.join(summary['kept'][:3]) + ('等' if len(summary['kept']) > 3 else '')
+        text += f"；{len(summary['kept'])} 个已消失的节点仍被链式节点引用，已保留：{names}"
+    return text
+
+
+def _refresh_subscription_source(subscription_id, force=False, trigger='manual'):
+    """拉取分组的来源链接并原地更新节点，返回结果摘要。
+
+    保护规则触发时抛出 SourceGuardError；拉取/解析失败抛出 ApiError。
+    需要在 app context 中调用，调用方负责持有 _source_refresh_lock。
+    """
+    subscription = db.session.get(Subscription, subscription_id)
+    if subscription is None or subscription.source is None:
+        raise ApiError('该分组未设置来源链接', 400)
+    url = subscription.source.url
+    db.session.rollback()  # 拉取外部订阅期间不持有数据库事务
+
+    try:
+        content = _fetch_subscription_content(url)
+        proxies = _sanitize_imported_proxies(ProxyParser.parse_subscription(content))
+    except ApiError as error:
+        _record_source_result(subscription_id, 'error', error.message)
+        raise
+    except Exception:
+        app.logger.exception('解析分组 %s 的来源订阅失败', subscription_id)
+        _record_source_result(subscription_id, 'error', '解析订阅内容失败')
+        raise ApiError('解析订阅内容失败，请查看服务日志', 502)
+
+    subscription = db.session.get(Subscription, subscription_id)
+    if subscription is None or subscription.source is None:
+        raise ApiError('分组或来源链接已被删除', 409)
+    current_nodes = sorted(subscription.nodes, key=lambda node: (node.order or 0, node.id))
+    fetched, current = len(proxies), len(current_nodes)
+    if not force:
+        reason = None
+        if fetched == 0:
+            reason = '机场返回了 0 个节点'
+        elif current and fetched < current * SOURCE_SHRINK_RATIO:
+            reason = f'节点数从 {current} 个骤减到 {fetched} 个'
+        if reason:
+            message = f'{reason}，已跳过本次更新并保留现有节点'
+            _record_source_result(subscription_id, 'skipped', message)
+            app.logger.warning('分组 %s 来源更新（%s）被跳过：%s', subscription_id, trigger, reason)
+            raise SourceGuardError(message, fetched, current)
+
+    try:
+        summary = _apply_source_proxies(subscription, current_nodes, proxies)
+        status = 'success' if summary['changed'] else 'unchanged'
+        message = _source_summary_text(summary)
+        if force:
+            message = '强制更新：' + message
+        _set_source_result(subscription.source, status, message, success=True)
+        db.session.commit()
+    except Exception:
+        db.session.rollback()
+        app.logger.exception('写入分组 %s 的来源节点失败', subscription_id)
+        _record_source_result(subscription_id, 'error', '写入节点失败')
+        raise ApiError('写入节点失败，请查看服务日志', 500)
+
+    if summary['changed']:
+        _invalidate_subscription_cache(f'source-refresh:{subscription_id}')
+    app.logger.info('分组 %s 来源更新（%s）：%s', subscription_id, trigger, message)
+    return {
+        'status': status, 'message': message,
+        **{key: summary[key] for key in ('fetched', 'added', 'updated', 'unchanged', 'removed', 'unlinked')},
+        'kept': len(summary['kept']),
+    }
+
+
+@app.route('/api/subscriptions/<int:sub_id>/source', methods=['PUT', 'DELETE'])
+@login_required
+def manage_subscription_source(sub_id):
+    """设置或移除分组的来源链接与自动更新间隔"""
+    sub = db.get_or_404(Subscription, sub_id)
+    if request.method == 'DELETE':
+        if sub.source is not None:
+            sub.source = None
+            db.session.commit()
+        return jsonify({'success': True, 'subscription': _serialize_subscription(sub)})
+
+    data = _json_body()
+    interval = _parse_source_interval(data.get('interval_hours'))
+    _upsert_subscription_source(sub, data.get('url'), interval_hours=interval)
+    db.session.commit()
+    return jsonify({'success': True, 'subscription': _serialize_subscription(sub)})
+
+
+@app.route('/api/subscriptions/<int:sub_id>/source/refresh', methods=['POST'])
+@login_required
+def refresh_subscription_source_now(sub_id):
+    """立即从来源链接更新分组节点；force=true 时忽略保护规则"""
+    db.get_or_404(Subscription, sub_id)
+    force = _parse_bool(_json_body().get('force'), False)
+    if not _source_refresh_lock.acquire(timeout=90):
+        raise ApiError('另一个更新任务正在进行，请稍后再试', 409)
+    try:
+        result = _refresh_subscription_source(sub_id, force=force, trigger='manual')
+    except SourceGuardError as error:
+        return _error_json(error.message, 409, guard=True, fetched=error.fetched, current=error.current)
+    finally:
+        _source_refresh_lock.release()
+    return jsonify({'success': True, **result})
+
+
+def _due_subscription_sources(now=None):
+    now = now or datetime.utcnow()
+    return [
+        source.subscription_id
+        for source in SubscriptionSource.query.filter(SubscriptionSource.interval_hours > 0)
+        .order_by(SubscriptionSource.subscription_id)
+        if source.last_run_at is None or now - source.last_run_at >= timedelta(hours=source.interval_hours)
+    ]
+
+
+def run_source_refresh_once():
+    """定时任务：更新所有到期的分组来源。另一个更新正在进行时返回 None。"""
+    if not _source_refresh_lock.acquire(blocking=False):
+        return None
+    try:
+        with app.app_context():
+            try:
+                results = {}
+                for sub_id in _due_subscription_sources():
+                    try:
+                        results[sub_id] = _refresh_subscription_source(sub_id, trigger='timer')['status']
+                    except SourceGuardError:
+                        results[sub_id] = 'skipped'
+                    except ApiError as error:
+                        app.logger.warning('分组 %s 定时更新失败：%s', sub_id, error.message)
+                        results[sub_id] = 'error'
+                return results
+            finally:
+                db.session.remove()
+    finally:
+        _source_refresh_lock.release()
+
+
+def start_source_refresh_worker(interval=SOURCE_WORKER_CHECK_SECONDS, initial_delay=30):
+    def loop():
+        delay = initial_delay
+        while not _sync_worker_stop.wait(delay):
+            delay = interval
+            try:
+                run_source_refresh_once()
+            except Exception:
+                app.logger.exception('分组来源定时更新失败')
+
+    worker = threading.Thread(target=loop, name='clashshare-source-refresh', daemon=True)
+    worker.start()
+    app.logger.info('分组来源定时更新线程已启动，每 %s 秒检查一次', interval)
+    return worker
 
 
 def _node_chain_summary(config):
@@ -3393,12 +3729,17 @@ def batch_import_nodes():
             config = node.get_config()
             if any(_chain_references(config).values()):
                 node.set_config(_bind_chain_links(config, batch_names))
+        remembered = False
+        if subscription is not None and _parse_bool(data.get('remember_source'), False):
+            _upsert_subscription_source(subscription, data.get('url'), status='success',
+                                        message=f'首次导入 {len(nodes)} 个节点')
+            remembered = True
         db.session.commit()
     except Exception:
         db.session.rollback()
         return _internal_error_response('导入节点失败，请查看服务日志', 'batch import nodes failed')
 
-    return jsonify({'success': True, 'count': len(nodes)})
+    return jsonify({'success': True, 'count': len(nodes), 'source_remembered': remembered})
 
 
 @app.route('/api/nodes/<int:node_id>', methods=['PUT', 'DELETE'])
@@ -5858,6 +6199,8 @@ def init_db(backup=True):
     DATABASE_PATH.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     with app.app_context():
         result = run_migrations(backup=backup)
+        # 分组来源表不占用迁移编号（避免与上游未来的 schema 版本冲突），每次启动幂等创建
+        SubscriptionSource.__table__.create(bind=db.engine, checkfirst=True)
         try:
             _persist_chain_links()
             db.session.commit()
@@ -5994,6 +6337,7 @@ def serve_main():
                            '通过 HTTPS 反向代理访问时请设置 CLASHSHARE_SECURE_COOKIE=1')
     init_db()
     start_sync_worker()
+    start_source_refresh_worker()
 
     from waitress import serve
 

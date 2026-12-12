@@ -100,6 +100,30 @@ class Subscription(db.Model):
     # 多对多关系：订阅可以被多个用户使用
     users = db.relationship('User', secondary=user_subscription, back_populates='subscriptions')
 
+    # 来源链接（一键更新 / 定时更新）；删除分组时一并删除
+    source = db.relationship('SubscriptionSource', uselist=False, back_populates='subscription',
+                             cascade='all, delete-orphan')
+
+
+class SubscriptionSource(db.Model):
+    """订阅分组的来源链接：从机场订阅一键 / 定时更新分组内的节点。
+
+    独立成表、不占用 schema_version 迁移编号：启动时 CREATE TABLE IF NOT EXISTS。
+    """
+    __tablename__ = 'subscription_sources'
+
+    subscription_id = db.Column(db.Integer, db.ForeignKey('subscriptions.id', ondelete='CASCADE'), primary_key=True)
+    url = db.Column(db.Text, nullable=False)
+    interval_hours = db.Column(db.Integer, default=0, nullable=False)  # 0 = 不自动更新
+    last_run_at = db.Column(db.DateTime)       # 最近一次尝试（UTC）
+    last_success_at = db.Column(db.DateTime)   # 最近一次成功（UTC）
+    last_status = db.Column(db.String(20))     # success / unchanged / skipped / error
+    last_message = db.Column(db.String(500))
+    created_at = db.Column(db.DateTime, default=datetime.utcnow)
+    updated_at = db.Column(db.DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+    subscription = db.relationship('Subscription', back_populates='source')
+
 
 class Node(db.Model):
     """节点表"""

@@ -122,6 +122,51 @@
 
     // ------------------------------------------------------------------ 订阅分组
 
+    /** ISO UTC 时间 -> “3 小时前”；now 可注入便于测试。 */
+    function formatRelativeTime(iso, now = Date.now()) {
+        const time = Date.parse(iso || '');
+        if (Number.isNaN(time)) return '';
+        const seconds = Math.round((now - time) / 1000);
+        if (seconds < 0) {
+            const ahead = -seconds;
+            if (ahead < 60) return '即将';
+            if (ahead < 3600) return `${Math.round(ahead / 60)} 分钟后`;
+            if (ahead < 86400) return `${Math.round(ahead / 3600)} 小时后`;
+            return `${Math.round(ahead / 86400)} 天后`;
+        }
+        if (seconds < 60) return '刚刚';
+        if (seconds < 3600) return `${Math.floor(seconds / 60)} 分钟前`;
+        if (seconds < 86400) return `${Math.floor(seconds / 3600)} 小时前`;
+        return `${Math.floor(seconds / 86400)} 天前`;
+    }
+
+    function formatLocalTime(iso) {
+        const time = Date.parse(iso || '');
+        return Number.isNaN(time) ? '' : new Date(time).toLocaleString('zh-CN', { hour12: false });
+    }
+
+    const SOURCE_STATUS = {
+        success: { cls: 'badge-success', text: '已更新' },
+        unchanged: { cls: 'badge-success', text: '无变化' },
+        skipped: { cls: 'badge-warning', text: '已跳过' },
+        error: { cls: 'badge-danger', text: '失败' }
+    };
+
+    function subscriptionSourceCell(source, now = Date.now()) {
+        if (!source) return '<span class="text-muted">未设置</span>';
+        const status = SOURCE_STATUS[source.last_status] || { cls: 'badge-neutral', text: '未更新' };
+        const when = source.last_run_at ? formatRelativeTime(source.last_run_at, now) : '';
+        const interval = Number(source.interval_hours || 0);
+        const schedule = interval ? `每 ${interval} 小时` : '手动';
+        const tip = [
+            source.last_message || '',
+            source.last_run_at ? `上次尝试：${formatLocalTime(source.last_run_at)}` : '',
+            source.last_success_at ? `上次成功：${formatLocalTime(source.last_success_at)}` : '',
+            interval && source.next_run_at ? `下次自动更新：${formatLocalTime(source.next_run_at)}` : ''
+        ].filter(Boolean).join('\n');
+        return `<span class="pill-list" title="${esc(tip || '尚未更新过')}"><span class="badge ${esc(status.cls)}">${esc(status.text)}${when ? ` · ${esc(when)}` : ''}</span><span class="badge badge-outline">${esc(schedule)}</span></span>`;
+    }
+
     function subscriptionRow(sub) {
         const enabled = sub.enabled !== false;
         return `
@@ -129,10 +174,13 @@
                 <td class="cell-main"><span class="cell-title">${icon('folder', 'cell-icon')}<strong class="truncate">${esc(sub.name)}</strong></span></td>
                 <td class="cell-meta">${cellLabel('用户')}${userBadges(sub.user_names)}</td>
                 <td class="cell-meta col-num">${cellLabel('节点')}<span class="num">${esc(sub.node_count ?? 0)}</span></td>
+                <td class="cell-meta">${cellLabel('来源')}${subscriptionSourceCell(sub.source)}</td>
                 <td class="cell-meta">${statusBadge(enabled)}</td>
                 <td class="cell-meta cell-date col-optional">${cellLabel('创建')}${esc(sub.created_at || '-')}</td>
                 <td class="cell-actions">
                     <div class="row-actions">
+                        ${sub.source ? iconButton('cloud-download', '立即从来源更新节点', 'refreshSubscriptionSource', [sub.id]) : ''}
+                        ${iconButton('link', sub.source ? '编辑来源链接' : '设置来源链接', 'showSubscriptionSourceModal', [sub.id])}
                         ${iconButton('list-checks', '管理节点', 'showManageSubscriptionNodesModal', [sub.id])}
                         ${iconButton(enabled ? 'pause' : 'play', enabled ? '停用分组' : '启用分组', 'toggleSubscriptionEnabled', [sub.id, !enabled])}
                         ${iconButton('refresh-cw', '更换订阅链接', 'rotateSubscriptionLink', ['subscriptions', sub.id])}
@@ -467,6 +515,8 @@
         subscriptionBadge,
         protocolBadge,
         subscriptionRow,
+        subscriptionSourceCell,
+        formatRelativeTime,
         nodeRow,
         describeChain,
         relayRow,

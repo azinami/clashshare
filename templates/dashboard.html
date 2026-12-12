@@ -139,6 +139,7 @@
                 <details class="hint">
                     <summary><i class="icon" data-lucide="info" aria-hidden="true"></i><span class="hint-text">分组用于组织节点，分配给用户后其中节点会进入用户订阅。</span><span class="hint-toggle">说明</span></summary>
                     <p>订阅管理用于创建节点分组。在节点管理中添加节点时，可以选择归属到某个分组；也可以在分组中直接勾选节点。停用分组后，分组订阅链接将不可用。</p>
+                    <p>分组可以设置“来源链接”（机场订阅），之后点击“立即更新”或按设定间隔自动更新：同名节点原地更新，新节点追加到该分组末尾，消失的节点删除。机场返回 0 个节点或节点数骤减一半以上时会跳过本次更新，保留现有节点。</p>
                 </details>
                 <div class="table-container">
                     <table id="subscriptions-table" class="data-table">
@@ -147,6 +148,7 @@
                                 <th scope="col">分组名称</th>
                                 <th scope="col">所属用户</th>
                                 <th scope="col" class="col-num">节点数</th>
+                                <th scope="col">来源更新</th>
                                 <th scope="col">状态</th>
                                 <th scope="col" class="col-optional">创建时间</th>
                                 <th scope="col" class="col-actions"><span class="visually-hidden">操作</span></th>
@@ -359,6 +361,41 @@
         </div>
     </div>
     
+    <!-- 分组来源链接模态框 -->
+    <div id="subscriptionSourceModal" class="modal" aria-hidden="true">
+        <div class="modal-content" role="dialog" aria-modal="true" aria-labelledby="subscriptionSourceModal-title">
+            <div class="modal-header">
+                <h2 id="subscriptionSourceModal-title">来源链接：<span id="sourceSubscriptionName"></span></h2>
+                <button type="button" class="btn-icon modal-close" data-modal-close aria-label="关闭" title="关闭"><i class="icon" data-lucide="x" aria-hidden="true"></i></button>
+            </div>
+            <div class="modal-body">
+                <p class="modal-intro">设置机场订阅链接后，可一键或定时更新本分组的节点：同名节点原地更新（保留排序、自定义名称和用户分配），新节点追加到本分组末尾，消失的节点删除。</p>
+                <div class="form-group">
+                    <label for="sourceUrl">机场订阅链接</label>
+                    <input type="text" id="sourceUrl" placeholder="https://..." autocomplete="off" spellcheck="false">
+                </div>
+                <div class="form-group">
+                    <label for="sourceInterval">自动更新</label>
+                    <select id="sourceInterval">
+                        <option value="0">关闭（只手动更新）</option>
+                        <option value="1">每 1 小时</option>
+                        <option value="3">每 3 小时</option>
+                        <option value="6">每 6 小时</option>
+                        <option value="12">每 12 小时</option>
+                        <option value="24">每 24 小时</option>
+                    </select>
+                    <small class="form-hint">机场返回 0 个节点，或节点数比当前少一半以上时，自动更新会跳过并保留现有节点。</small>
+                </div>
+                <p id="sourceLastResult" class="form-hint form-hint--block" hidden></p>
+            </div>
+            <div class="modal-footer">
+                <button type="button" id="sourceRemoveButton" class="btn btn-danger-soft" data-action="removeSubscriptionSource">移除来源</button>
+                <button type="button" class="btn btn-secondary" data-modal-close>取消</button>
+                <button type="button" class="btn btn-primary" data-action="saveSubscriptionSource">保存</button>
+            </div>
+        </div>
+    </div>
+
     <!-- 添加节点模态框 -->
     <div id="addNodeModal" class="modal" aria-hidden="true">
         <div class="modal-content modal-large" role="dialog" aria-modal="true" aria-labelledby="addNodeModal-title">
@@ -416,6 +453,13 @@
                     <select id="importSubscription">
                         <option value="">不归属任何分组</option>
                     </select>
+                </div>
+                <div class="form-group">
+                    <label class="checkbox-inline-label">
+                        <input type="checkbox" id="importRememberSource" checked>
+                        <span>记住此链接，作为该分组的来源</span>
+                    </label>
+                    <small class="form-hint">选择了归属分组时生效。之后可在“订阅分组”中一键更新或设置自动更新。</small>
                 </div>
             </div>
             <div class="modal-footer">

@@ -20,7 +20,7 @@ const $ = id => document.getElementById(id);
 
 // ============ 状态（按领域分组） ============
 
-const subState = { items: [], loaded: false, manageId: null };
+const subState = { items: [], loaded: false, manageId: null, sourceId: null };
 const nodeState = {
     items: [], loaded: false, orderSaving: false, reloadPending: false,
     editId: null, editProtocol: null, sortable: null
@@ -357,11 +357,11 @@ async function loadStats() {
 function loadSubscriptions() {
     const tbody = tbodyOf('subscriptions-table');
     return loadResource({
-        key: 'subscriptions', url: '/api/subscriptions', state: subState, tbody, colspan: 6,
+        key: 'subscriptions', url: '/api/subscriptions', state: subState, tbody, colspan: 7,
         apply: data => {
             subState.items = Array.isArray(data) ? data : [];
             renderRows(tbody, subState.items, R.subscriptionRow, {
-                colspan: 6, empty: '暂无分组，点击右上角“创建分组”添加'
+                colspan: 7, empty: '暂无分组，点击右上角“创建分组”添加'
             });
             renderOverview();
         }
@@ -458,6 +458,80 @@ async function saveSubscriptionNodes() {
     refresh(['subscriptions', 'nodes', 'users']);
 }
 
+// ---------- 分组来源链接：一键更新 / 定时更新 ----------
+
+function findSubscription(id) {
+    return subState.items.find(item => Number(item.id) === Number(id));
+}
+
+function showSubscriptionSourceModal(subscriptionId) {
+    const sub = findSubscription(subscriptionId);
+    if (!sub) return;
+    subState.sourceId = Number(subscriptionId);
+    const source = sub.source;
+    $('sourceSubscriptionName').textContent = sub.name;
+    $('sourceUrl').value = source?.url || '';
+    $('sourceInterval').value = String(source?.interval_hours || 0);
+    $('sourceRemoveButton').hidden = !source;
+    const result = $('sourceLastResult');
+    const text = source?.last_message
+        ? `上次结果：${source.last_message}${source.last_run_at ? `（${R.formatRelativeTime(source.last_run_at)}）` : ''}`
+        : '';
+    result.textContent = text;
+    result.hidden = !text;
+    openModal('subscriptionSourceModal');
+}
+
+async function saveSubscriptionSource() {
+    const url = $('sourceUrl').value.trim();
+    const interval_hours = Number($('sourceInterval').value || 0);
+    if (!url) return warn('请输入机场订阅链接');
+    await api(`/api/subscriptions/${encodeURIComponent(subState.sourceId)}/source`, {
+        method: 'PUT', body: { url, interval_hours }
+    });
+    closeModal('subscriptionSourceModal');
+    notify.success(interval_hours ? `来源已保存，每 ${interval_hours} 小时自动更新` : '来源已保存');
+    refresh(['subscriptions']);
+}
+
+async function removeSubscriptionSource() {
+    const ok = await confirmDialog({
+        title: '移除来源链接',
+        message: '移除后不再自动更新，也无法一键更新。分组里现有的节点不受影响。',
+        confirmText: '移除', danger: true
+    });
+    if (!ok) return;
+    await api(`/api/subscriptions/${encodeURIComponent(subState.sourceId)}/source`, { method: 'DELETE' });
+    closeModal('subscriptionSourceModal');
+    notify.success('来源链接已移除');
+    refresh(['subscriptions']);
+}
+
+async function refreshSubscriptionSource(subscriptionId, force = false) {
+    const path = `/api/subscriptions/${encodeURIComponent(subscriptionId)}/source/refresh`;
+    let data;
+    try {
+        data = await api(path, { method: 'POST', body: { force: Boolean(force) } });
+    } catch (error) {
+        if (!error?.data?.guard || force) {
+            refresh(['subscriptions']);  // 显示失败状态
+            throw error;
+        }
+        refresh(['subscriptions']);
+        const sub = findSubscription(subscriptionId);
+        const ok = await confirmDialog({
+            title: '已跳过本次更新',
+            message: `${error.message}\n\n机场可能正在禁止更新订阅。如果确认机场节点确实变少了，可以强制更新：`
+                + `分组「${sub?.name || ''}」现有 ${error.data.current} 个节点，将按拉取到的 ${error.data.fetched} 个节点更新。`,
+            confirmText: '仍然强制更新', cancelText: '保留现有节点', danger: true
+        });
+        if (!ok) return;
+        return refreshSubscriptionSource(subscriptionId, true);
+    }
+    notify.success(data?.message || '更新完成');
+    refreshAfterNodeChange();
+}
+
 // ============ 节点管理 ============
 
 function nodesTbody() {
@@ -542,12 +616,13 @@ async function addNode() {
 async function batchImportNodes() {
     const url = $('importUrl').value.trim();
     const subscription_id = $('importSubscription').value || null;
+    const remember_source = Boolean(subscription_id) && $('importRememberSource').checked;
     if (!url) return warn('请输入订阅链接');
     const ok = await confirmDialog({ title: '批量导入节点', message: '确定要从此链接导入节点吗？', confirmText: '开始导入' });
     if (!ok) return;
-    const data = await api('/api/nodes/batch-import', { method: 'POST', body: { url, subscription_id } });
+    const data = await api('/api/nodes/batch-import', { method: 'POST', body: { url, subscription_id, remember_source } });
     closeModal('batchImportModal');
-    notify.success(data?.message || '节点导入完成');
+    notify.success(data?.message || `已导入 ${data?.count ?? 0} 个节点${data?.source_remembered ? '，并记住为该分组的来源' : ''}`);
     refreshAfterNodeChange();
 }
 
@@ -5009,6 +5084,7 @@ function registerDashboardActions() {
         // 订阅
         showAddSubscriptionModal, addSubscription, deleteSubscription, toggleSubscriptionEnabled,
         rotateSubscriptionLink, showManageSubscriptionNodesModal, saveSubscriptionNodes,
+        showSubscriptionSourceModal, saveSubscriptionSource, removeSubscriptionSource, refreshSubscriptionSource,
         // 节点
         showAddNodeModal, showBatchImportModal, addNode, batchImportNodes, exportNode, renameNode, deleteNode,
         toggleAllNodeSelection, updateBatchDeleteButton, batchDeleteNodes, moveNodeToPosition,

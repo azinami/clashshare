@@ -3,7 +3,9 @@ Clash Meta 配置生成器
 生成包含代理节点和分流规则的完整 Clash 配置
 """
 
+import copy
 import logging
+import re
 
 import yaml
 from typing import List, Dict, Any
@@ -18,7 +20,12 @@ except ImportError:
 
 class ClashConfigGenerator:
     """Clash Meta 配置生成器"""
-    
+
+    # [local patch] dialer-proxy 链式副本：模板顶层声明，CHAIN_NODES 占位符展开
+    DIALER_CHAIN_KEY = 'x-dialer-chain'
+    CHAIN_NODES_PLACEHOLDER = 'CHAIN_NODES'
+    DIALER_CHAIN_SKIP_TYPES = {'direct', 'reject', 'reject-drop', 'pass', 'dns', 'relay'}
+
     def __init__(self):
         self.config = {}
     
@@ -132,26 +139,91 @@ class ClashConfigGenerator:
         try:
             # 解析模板
             template = yaml.safe_load(template_content)
-            
+            group_proxies = selectable_proxies if selectable_proxies is not None else proxies
+
+            # [local patch] 按 x-dialer-chain 为普通节点生成 dialer-proxy 副本（不进入 PROXY_NODES）
+            chain_spec = template.pop(self.DIALER_CHAIN_KEY, None)
+            chain_proxies = self._build_dialer_chain_proxies(chain_spec, group_proxies, proxies)
+
             # 替换 proxies 部分
-            template['proxies'] = proxies
-            
+            template['proxies'] = proxies + chain_proxies
+
             # 更新 proxy-groups 中的节点列表
             if 'proxy-groups' in template:
-                group_proxies = selectable_proxies if selectable_proxies is not None else proxies
                 proxy_names = [p['name'] for p in group_proxies]
                 template['proxy-groups'] = self._update_proxy_groups(
-                    template['proxy-groups'], 
-                    proxy_names
+                    template['proxy-groups'],
+                    proxy_names,
+                    [p['name'] for p in chain_proxies]
                 )
-            
+
             return template
             
         except yaml.YAMLError as e:
             raise ValueError(f"模板解析失败: {str(e)}")
     
-    def _update_proxy_groups(self, groups: List[Dict[str, Any]], 
-                            proxy_names: List[str]) -> List[Dict[str, Any]]:
+    def _build_dialer_chain_proxies(self, spec: Any,
+                                    candidates: List[Dict[str, Any]],
+                                    existing: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """
+        [local patch] 根据模板的 x-dialer-chain 生成链式副本节点。
+
+        x-dialer-chain:
+          dialer-proxy: 链式前置      # 必填：副本的前置（节点或策略组名）
+          prefix: "Chain："           # 必填：副本名称前缀
+          exclude-filter: "正则"       # 可选：名称匹配的节点不生成副本
+
+        自动跳过：direct/reject/dns/relay 等特殊类型、已带 dialer-proxy 的节点。
+        candidates 只含可展示节点，隐藏的链式依赖节点不会被复制。
+        """
+        if spec is None:
+            return []
+        key = self.DIALER_CHAIN_KEY
+        if not isinstance(spec, dict):
+            raise ValueError(f'模板中的 {key} 必须是映射（键值对象）')
+
+        dialer = spec.get('dialer-proxy')
+        prefix = spec.get('prefix')
+        if not isinstance(dialer, str) or not dialer.strip():
+            raise ValueError(f'模板中的 {key}.dialer-proxy 不能为空')
+        if not isinstance(prefix, str) or not prefix:
+            raise ValueError(f'模板中的 {key}.prefix 不能为空')
+        dialer = dialer.strip()
+
+        exclude_re = None
+        exclude = spec.get('exclude-filter')
+        if exclude:
+            try:
+                exclude_re = re.compile(str(exclude))
+            except re.error as e:
+                raise ValueError(f'模板中的 {key}.exclude-filter 不是有效的正则: {e}')
+
+        used_names = {p.get('name') for p in existing}
+        chain_proxies = []
+        for proxy in candidates:
+            name = proxy.get('name')
+            if not name:
+                continue
+            if str(proxy.get('type', '')).lower() in self.DIALER_CHAIN_SKIP_TYPES:
+                continue
+            if proxy.get('dialer-proxy'):
+                continue
+            if exclude_re is not None and exclude_re.search(str(name)):
+                continue
+            chain_name = f'{prefix}{name}'
+            if chain_name in used_names:
+                logger.warning('链式副本与已有节点重名，已跳过: %s', chain_name)
+                continue
+            clone = copy.deepcopy(proxy)
+            clone['name'] = chain_name
+            clone['dialer-proxy'] = dialer
+            used_names.add(chain_name)
+            chain_proxies.append(clone)
+        return chain_proxies
+
+    def _update_proxy_groups(self, groups: List[Dict[str, Any]],
+                            proxy_names: List[str],
+                            chain_names: List[str] = None) -> List[Dict[str, Any]]:
         """
         更新代理组中的节点列表
         
@@ -174,6 +246,9 @@ class ClashConfigGenerator:
                     if proxy == 'PROXY_NODES':
                         # 替换为所有节点
                         new_proxies.extend(proxy_names)
+                    elif proxy == self.CHAIN_NODES_PLACEHOLDER:
+                        # [local patch] 替换为 x-dialer-chain 生成的链式副本
+                        new_proxies.extend(chain_names or [])
                     else:
                         new_proxies.append(proxy)
                 updated_group['proxies'] = new_proxies
